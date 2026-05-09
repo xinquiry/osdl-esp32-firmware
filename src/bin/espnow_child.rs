@@ -1,18 +1,21 @@
 //! ESP-NOW child — broadcasts telemetry + REG, listens for commands
-//! addressed to its MAC, bridges those commands to a UART port (pins
-//! 4/5 = LilyGO's labeled RS485_TX_1/RX_1), forwards any UART replies
-//! back via ESP-NOW, and mirrors traffic on the on-board ST7796 LCD.
+//! addressed to its MAC, bridges those commands to the on-board RS-485
+//! transceiver, forwards any RS-485 replies back via ESP-NOW, and
+//! mirrors traffic on the on-board ST7796 LCD.
 //!
 //! Inbound ESP-NOW frame format: [dst_mac(6) | payload(...)]
 //! Child filters by checking dst_mac matches its own MAC.
 //!
-//! UART bridge:
-//!   * GPIO4 TX, GPIO5 RX, 9600 baud (Runze default), 8N1.
-//!   * For loopback testing without hardware, jumper GPIO4 <-> GPIO5.
-//!   * For real lab use, add a MAX485 transceiver between these pins and
-//!     the device's RS-485 A/B lines.
-//!   * RX frames are coalesced with a 50 ms idle timeout, same scheme as
-//!     `DirectSerialTransport` on the Mac side, then broadcast to the
+//! RS-485 bridge:
+//!   * LilyGO T-Connect Pro has a built-in TD501D485H-A transceiver wired to
+//!     GPIO17 (TX) / GPIO18 (RX). No external MAX485 needed — connect the
+//!     Runze pump's RS-485 A/B lines (+ GND) directly to the T-Connect's
+//!     RS-485 header.
+//!   * For loopback testing without a real device, jumper GPIO17 ↔ GPIO18
+//!     (or connect the RS-485 A/B headers of two T-Connect boards).
+//!   * 9600 baud, 8N1 (Runze SY-03B default).
+//!   * RX frames are coalesced with a 50 ms idle timeout — same scheme as
+//!     `DirectSerialTransport` on the Mac side — then broadcast to the
 //!     gateway with the usual dst_mac = broadcast header.
 //!
 //! LilyGO T-Connect Pro ST7796 pins (SPI2, no MISO):
@@ -138,19 +141,20 @@ fn main() -> anyhow::Result<()> {
     peer.encrypt = false;
     espnow.add_peer(peer)?;
 
-    // -------- UART bridge --------
-    // Drive GPIO4 / GPIO5 as UART1 TX/RX at UART_BAUD. For loopback testing,
-    // short GPIO4↔GPIO5 with a jumper wire. For production, add a MAX485.
+    // -------- RS-485 bridge (via on-board TD501D485H-A transceiver) --------
+    // GPIO17 → transceiver DI (drives A/B lines)
+    // GPIO18 ← transceiver RO (receives A/B lines)
+    // The transceiver handles DE/RE internally so no direction pin is needed.
     let uart = Arc::new(UartDriver::new(
         peripherals.uart1,
-        peripherals.pins.gpio4,
-        peripherals.pins.gpio5,
+        peripherals.pins.gpio17,
+        peripherals.pins.gpio18,
         Option::<AnyIOPin>::None,
         Option::<AnyIOPin>::None,
         &UartConfig::new().baudrate(esp_idf_svc::hal::units::Hertz(UART_BAUD)),
     )?);
     log::info!(
-        "[uart] bridge ready on GPIO4(TX)/GPIO5(RX) @ {} baud",
+        "[uart] RS-485 bridge ready on GPIO17(TX)/GPIO18(RX) @ {} baud",
         UART_BAUD
     );
 
