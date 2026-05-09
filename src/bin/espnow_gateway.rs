@@ -10,7 +10,6 @@
 //!   Mac → gateway:  `TX <dst_mac_hex> <hex_bytes>\n`
 //!                     (dst_mac is embedded in payload so child can filter)
 
-use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -18,7 +17,10 @@ use std::time::Duration;
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::espnow::{EspNow, PeerInfo};
+use esp_idf_svc::hal::gpio::AnyIOPin;
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::uart::{config::Config as UartConfig, UartDriver};
+use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::{esp_mac_type_t_ESP_MAC_WIFI_STA, esp_read_mac};
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi};
@@ -40,6 +42,22 @@ fn main() -> anyhow::Result<()> {
     let peripherals = Peripherals::take()?;
     let sys_loop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
+
+    // UART0 = CH343 "COM" port. ESP-IDF's default `stdin` goes through newlib +
+    // VFS and silently drops most lines on this sdkconfig (line-discipline
+    // issues — most `TX ...\n` writes from Mac never surface to `read_line`).
+    // Take UART0 directly so we read raw bytes ourselves. `log::info!` output
+    // still works because the logger writes TX bytes via register writes that
+    // bypass the driver's RX path.
+    let uart0 = UartDriver::new(
+        peripherals.uart0,
+        peripherals.pins.gpio43,
+        peripherals.pins.gpio44,
+        Option::<AnyIOPin>::None,
+        Option::<AnyIOPin>::None,
+        &UartConfig::new().baudrate(Hertz(115_200)),
+    )?;
+    let uart0 = Arc::new(uart0);
 
     let mut wifi = EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs))?;
     wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
@@ -77,34 +95,13 @@ fn main() -> anyhow::Result<()> {
         let _ = tx_for_rx_cb.send(GwEvent::Rx { src, data: data.to_vec() });
     })?;
 
-    // Stdin reader thread — parses TX lines from Mac.
-    let tx_for_stdin = tx.clone();
-    thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => {
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match parse_tx_line(trimmed) {
-                        Ok((dst, data)) => {
-                            let _ = tx_for_stdin.send(GwEvent::TxRequest { dst, data });
-                        }
-                        Err(e) => emit_line(&format!("ER parse: {}", e)),
-                    }
-                }
-                Err(_) => thread::sleep(Duration::from_millis(100)),
-            }
-        }
-    });
+    // UART0 reader thread — byte-level accumulate until `\n`, then parse.
+    // Replaces the old `io::stdin().read_line()` approach which lost most lines.
+    let tx_for_uart = tx.clone();
+    let uart0_for_reader = Arc::clone(&uart0);
+    thread::Builder::new()
+        .stack_size(4 * 1024)
+        .spawn(move || uart0_reader_task(uart0_for_reader, tx_for_uart))?;
 
     log::info!("[gateway] ready (broadcast mode, channel {})", CHANNEL);
 
@@ -176,4 +173,61 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("bad hex at {}", i))?);
     }
     Ok(out)
+}
+
+/// Block-read bytes from UART0 (CH343 link to Mac), accumulate until `\n`,
+/// then dispatch parsed `TX ...` lines onto the event channel. Lines over
+/// 1 KiB are dropped with an `ER overflow` reply. Treats `\r` as whitespace
+/// so CRLF works too.
+fn uart0_reader_task(uart: Arc<UartDriver<'static>>, tx: Sender<GwEvent>) {
+    const MAX_LINE: usize = 1024;
+    let mut buf = [0u8; 128];
+    let mut line = Vec::<u8>::with_capacity(128);
+
+    loop {
+        // portMAX_DELAY — block until something arrives.
+        match uart.read(&mut buf, u32::MAX) {
+            Ok(0) => continue,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        let trimmed = trim_cr(&line);
+                        if !trimmed.is_empty() {
+                            match std::str::from_utf8(trimmed) {
+                                Ok(s) => match parse_tx_line(s) {
+                                    Ok((dst, data)) => {
+                                        let _ = tx.send(GwEvent::TxRequest { dst, data });
+                                    }
+                                    Err(e) => emit_line(&format!("ER parse: {}", e)),
+                                },
+                                Err(_) => emit_line("ER parse: non-utf8"),
+                            }
+                        }
+                        line.clear();
+                    } else if line.len() >= MAX_LINE {
+                        emit_line("ER overflow");
+                        line.clear();
+                    } else {
+                        line.push(b);
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("[uart0 rx] read error: {:?}", e);
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn trim_cr(b: &[u8]) -> &[u8] {
+    let mut end = b.len();
+    while end > 0 && (b[end - 1] == b'\r' || b[end - 1] == b' ' || b[end - 1] == b'\t') {
+        end -= 1;
+    }
+    let mut start = 0;
+    while start < end && (b[start] == b' ' || b[start] == b'\t') {
+        start += 1;
+    }
+    &b[start..end]
 }
