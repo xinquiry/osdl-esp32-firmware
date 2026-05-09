@@ -56,7 +56,7 @@ const HARDWARE_ID: &str = "pump-01";
 const REG_INTERVAL_TICKS: u32 = 10; // REG every N telemetry ticks (1 tick = 1 s)
 
 // UART bridge — LilyGO labels these pins RS485_TX_1 / RS485_RX_1.
-const UART_BAUD: u32 = 9600; // Runze SY-03B default
+const UART_BAUD: u32 = 9600; // ChinWe Runze — confirmed by ThinkPad TCP ground truth
 const UART_FRAME_TIMEOUT_MS: u32 = 50;
 const ESPNOW_MAX_PAYLOAD: usize = 244; // 250-byte cap minus 6-byte dst_mac prefix
 
@@ -142,9 +142,12 @@ fn main() -> anyhow::Result<()> {
     espnow.add_peer(peer)?;
 
     // -------- RS-485 bridge (via on-board TD501D485H-A transceiver) --------
-    // GPIO17 → transceiver DI (drives A/B lines)
-    // GPIO18 ← transceiver RO (receives A/B lines)
-    // The transceiver handles DE/RE internally so no direction pin is needed.
+    // GPIO17 → transceiver TXD (drives A/B lines)
+    // GPIO18 ← transceiver RXD (receives A/B lines)
+    // The transceiver handles DE/RE internally, so no direction pin is needed.
+    // Push-pull default output is what the transceiver's logic side expects;
+    // verified end-to-end via the `uart-count` diagnostic firmware on a
+    // USB-RS485 sniffer.
     let uart = Arc::new(UartDriver::new(
         peripherals.uart1,
         peripherals.pins.gpio17,
@@ -153,6 +156,7 @@ fn main() -> anyhow::Result<()> {
         Option::<AnyIOPin>::None,
         &UartConfig::new().baudrate(esp_idf_svc::hal::units::Hertz(UART_BAUD)),
     )?);
+
     log::info!(
         "[uart] RS-485 bridge ready on GPIO17(TX)/GPIO18(RX) @ {} baud",
         UART_BAUD
