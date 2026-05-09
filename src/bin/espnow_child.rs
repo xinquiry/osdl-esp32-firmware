@@ -1,14 +1,25 @@
-//! ESP-NOW child — broadcasts telemetry, listens for commands addressed to its MAC,
-//! mirrors traffic on the on-board ST7796 LCD (222x480 portrait).
+//! ESP-NOW child — broadcasts telemetry + REG, listens for commands
+//! addressed to its MAC, bridges those commands to a UART port (pins
+//! 4/5 = LilyGO's labeled RS485_TX_1/RX_1), forwards any UART replies
+//! back via ESP-NOW, and mirrors traffic on the on-board ST7796 LCD.
 //!
-//! Inbound frame format: [dst_mac(6) | payload(...)]
+//! Inbound ESP-NOW frame format: [dst_mac(6) | payload(...)]
 //! Child filters by checking dst_mac matches its own MAC.
 //!
-//! LilyGO T-Connect Pro pins (ST7796 over SPI2/HSPI, no MISO needed):
+//! UART bridge:
+//!   * GPIO4 TX, GPIO5 RX, 9600 baud (Runze default), 8N1.
+//!   * For loopback testing without hardware, jumper GPIO4 <-> GPIO5.
+//!   * For real lab use, add a MAX485 transceiver between these pins and
+//!     the device's RS-485 A/B lines.
+//!   * RX frames are coalesced with a 50 ms idle timeout, same scheme as
+//!     `DirectSerialTransport` on the Mac side, then broadcast to the
+//!     gateway with the usual dst_mac = broadcast header.
+//!
+//! LilyGO T-Connect Pro ST7796 pins (SPI2, no MISO):
 //!   SCLK=12  MOSI=11  CS=21  DC=41  BL=46  RST=none (tied to EN)
-//! The panel is 222x480 inside a 320x480 controller window, so display_offset=(49,0).
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +29,7 @@ use esp_idf_svc::hal::delay::Ets;
 use esp_idf_svc::hal::gpio::{AnyIOPin, PinDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::spi::{config::Config as SpiConfig, config::DriverConfig, Dma, SpiDeviceDriver};
+use esp_idf_svc::hal::uart::{config::Config as UartConfig, UartDriver};
 use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::{esp_mac_type_t_ESP_MAC_WIFI_STA, esp_read_mac};
@@ -39,6 +51,11 @@ const BROADCAST: [u8; 6] = [0xFF; 6];
 const CHANNEL: u8 = 1;
 const HARDWARE_ID: &str = "pump-01";
 const REG_INTERVAL_TICKS: u32 = 10; // REG every N telemetry ticks (1 tick = 1 s)
+
+// UART bridge — LilyGO labels these pins RS485_TX_1 / RS485_RX_1.
+const UART_BAUD: u32 = 9600; // Runze SY-03B default
+const UART_FRAME_TIMEOUT_MS: u32 = 50;
+const ESPNOW_MAX_PAYLOAD: usize = 244; // 250-byte cap minus 6-byte dst_mac prefix
 
 // Panel — portrait, controller framebuffer is 320x480, visible window offset by 49 cols.
 const W: i32 = 222;
@@ -114,12 +131,28 @@ fn main() -> anyhow::Result<()> {
     }
     log::info!("[child] my MAC = {:02X?}", my_mac);
 
-    let espnow = EspNow::take()?;
+    let espnow = Arc::new(EspNow::take()?);
     let mut peer = PeerInfo::default();
     peer.peer_addr = BROADCAST;
     peer.channel = CHANNEL;
     peer.encrypt = false;
     espnow.add_peer(peer)?;
+
+    // -------- UART bridge --------
+    // Drive GPIO4 / GPIO5 as UART1 TX/RX at UART_BAUD. For loopback testing,
+    // short GPIO4↔GPIO5 with a jumper wire. For production, add a MAX485.
+    let uart = Arc::new(UartDriver::new(
+        peripherals.uart1,
+        peripherals.pins.gpio4,
+        peripherals.pins.gpio5,
+        Option::<AnyIOPin>::None,
+        Option::<AnyIOPin>::None,
+        &UartConfig::new().baudrate(esp_idf_svc::hal::units::Hertz(UART_BAUD)),
+    )?);
+    log::info!(
+        "[uart] bridge ready on GPIO4(TX)/GPIO5(RX) @ {} baud",
+        UART_BAUD
+    );
 
     // -------- Display thread --------
     // All panel access happens here so the callback never touches SPI.
@@ -132,11 +165,12 @@ fn main() -> anyhow::Result<()> {
     // Seed display with the static header right away.
     let _ = disp_tx.send(DisplayEvent::Tx { counter: 0, uptime_ms: 0 });
 
-    // -------- RX side --------
+    // -------- ESP-NOW RX → UART TX side --------
+    // Callback runs in WiFi task context, so it only drops the payload into a
+    // channel; the handler thread owns the actual UART write + display update.
     let (rx_tx, rx_rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
     let my_mac_for_cb = my_mac;
     espnow.register_recv_cb(move |_info: &esp_idf_svc::espnow::ReceiveInfo, data: &[u8]| {
-        // Frame: [dst_mac(6) | payload]
         if data.len() >= 6 && data[..6] == my_mac_for_cb {
             let payload = data[6..].to_vec();
             let _ = rx_tx.send(payload);
@@ -144,15 +178,21 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     let disp_tx_for_rx = disp_tx.clone();
+    let uart_for_rx = Arc::clone(&uart);
     thread::spawn(move || {
         let mut rx_count: u32 = 0;
         while let Ok(payload) = rx_rx.recv() {
             rx_count = rx_count.wrapping_add(1);
             log::info!(
-                "[rx-for-me] {} bytes: {:02X?}",
+                "[rx-for-me] {} bytes -> UART: {:02X?}",
                 payload.len(),
                 &payload[..payload.len().min(32)]
             );
+            match uart_for_rx.write(&payload) {
+                Ok(n) if n == payload.len() => {}
+                Ok(n) => log::warn!("[uart tx] short write: {}/{}", n, payload.len()),
+                Err(e) => log::warn!("[uart tx] failed: {:?}", e),
+            }
             let mut bytes = [0u8; 16];
             let bytes_len = payload.len().min(16);
             bytes[..bytes_len].copy_from_slice(&payload[..bytes_len]);
@@ -165,10 +205,20 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    // -------- UART RX → ESP-NOW TX side --------
+    // Reads bytes with idle-timeout framing, broadcasts each frame via ESP-NOW
+    // so the gateway picks it up as a normal RX line. Mother's
+    // `EspNowChildTransport` receives under transport_id=hardware_id.
+    let uart_for_reader = Arc::clone(&uart);
+    let espnow_for_reader = Arc::clone(&espnow);
+    thread::Builder::new()
+        .stack_size(4 * 1024)
+        .spawn(move || uart_reader_task(uart_for_reader, espnow_for_reader))?;
+
     // -------- TX loop --------
     // Send REG once immediately so the gateway/mother learns us fast, then every
     // REG_INTERVAL_TICKS as a heartbeat so late-booting mothers still pick us up.
-    let _ = send_reg(&espnow);
+    let _ = send_reg(&*espnow);
 
     let start = Instant::now();
     let mut counter: u32 = 0;
@@ -179,7 +229,7 @@ fn main() -> anyhow::Result<()> {
         payload[4..8].copy_from_slice(&uptime_ms.to_le_bytes());
 
         if counter > 0 && counter % REG_INTERVAL_TICKS == 0 {
-            let _ = send_reg(&espnow);
+            let _ = send_reg(&*espnow);
         }
 
         match espnow.send(BROADCAST, &payload) {
@@ -190,6 +240,70 @@ fn main() -> anyhow::Result<()> {
         counter = counter.wrapping_add(1);
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+/// Read from the UART driver in a blocking loop and broadcast each completed
+/// frame via ESP-NOW. Frames are coalesced with a UART_FRAME_TIMEOUT_MS idle
+/// gap — same scheme the Mac-side DirectSerialTransport uses. Payloads above
+/// ESPNOW_MAX_PAYLOAD (244 B) are split into successive broadcasts; the
+/// gateway's line protocol doesn't carry a length field, so each broadcast
+/// surfaces to the mother as its own `RX <mac> <hex>` line.
+fn uart_reader_task(uart: Arc<UartDriver<'static>>, espnow: Arc<EspNow>) {
+    let mut read_buf = [0u8; 256];
+    let mut frame = Vec::<u8>::with_capacity(512);
+    let idle_ticks = pdms_to_ticks(UART_FRAME_TIMEOUT_MS);
+
+    loop {
+        // Block up to 1 s for the first byte of a new frame. Using a timeout
+        // (not portMAX_DELAY) keeps us responsive if we ever need to bail.
+        match uart.read(&mut read_buf, pdms_to_ticks(1_000)) {
+            Ok(0) => continue,
+            Ok(n) => frame.extend_from_slice(&read_buf[..n]),
+            Err(e) => {
+                // ESP_ERR_TIMEOUT (263) is the normal "idle, no bytes yet" case.
+                // Only surface other errors.
+                if e.code() != esp_idf_svc::sys::ESP_ERR_TIMEOUT as i32 {
+                    log::warn!("[uart rx] read error: {:?}", e);
+                    thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
+        }
+
+        // Coalesce: keep pulling bytes until the line has been quiet for
+        // UART_FRAME_TIMEOUT_MS, then flush whatever we've buffered.
+        loop {
+            match uart.read(&mut read_buf, idle_ticks) {
+                Ok(0) => break, // idle timeout
+                Ok(n) => frame.extend_from_slice(&read_buf[..n]),
+                Err(_) => break,
+            }
+        }
+
+        if frame.is_empty() {
+            continue;
+        }
+
+        log::info!(
+            "[uart rx -> radio] {} bytes: {:02X?}",
+            frame.len(),
+            &frame[..frame.len().min(32)]
+        );
+
+        for chunk in frame.chunks(ESPNOW_MAX_PAYLOAD) {
+            if let Err(e) = espnow.send(BROADCAST, chunk) {
+                log::warn!("[uart rx -> radio] send failed: {:?}", e);
+            }
+        }
+        frame.clear();
+    }
+}
+
+/// Convert milliseconds to FreeRTOS ticks for `UartDriver::read`.
+fn pdms_to_ticks(ms: u32) -> u32 {
+    // pdMS_TO_TICKS(x) = (x * configTICK_RATE_HZ) / 1000 — usually 100 Hz.
+    let hz = esp_idf_svc::sys::configTICK_RATE_HZ;
+    (ms.saturating_mul(hz)) / 1000
 }
 
 /// Broadcast a registration frame so the mother can build its MAC -> hardware_id
