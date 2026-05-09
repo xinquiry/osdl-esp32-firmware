@@ -37,6 +37,8 @@ use mipidsi::Builder;
 
 const BROADCAST: [u8; 6] = [0xFF; 6];
 const CHANNEL: u8 = 1;
+const HARDWARE_ID: &str = "pump-01";
+const REG_INTERVAL_TICKS: u32 = 10; // REG every N telemetry ticks (1 tick = 1 s)
 
 // Panel — portrait, controller framebuffer is 320x480, visible window offset by 49 cols.
 const W: i32 = 222;
@@ -164,6 +166,10 @@ fn main() -> anyhow::Result<()> {
     });
 
     // -------- TX loop --------
+    // Send REG once immediately so the gateway/mother learns us fast, then every
+    // REG_INTERVAL_TICKS as a heartbeat so late-booting mothers still pick us up.
+    let _ = send_reg(&espnow);
+
     let start = Instant::now();
     let mut counter: u32 = 0;
     loop {
@@ -172,6 +178,10 @@ fn main() -> anyhow::Result<()> {
         payload[0..4].copy_from_slice(&counter.to_le_bytes());
         payload[4..8].copy_from_slice(&uptime_ms.to_le_bytes());
 
+        if counter > 0 && counter % REG_INTERVAL_TICKS == 0 {
+            let _ = send_reg(&espnow);
+        }
+
         match espnow.send(BROADCAST, &payload) {
             Ok(()) => log::info!("[tx] counter={} uptime_ms={}", counter, uptime_ms),
             Err(e) => log::warn!("[tx] failed: {:?}", e),
@@ -179,6 +189,26 @@ fn main() -> anyhow::Result<()> {
         let _ = disp_tx.send(DisplayEvent::Tx { counter, uptime_ms });
         counter = counter.wrapping_add(1);
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Broadcast a registration frame so the mother can build its MAC -> hardware_id
+/// table without any hard-coded config. Format: ASCII `REG <hardware_id>`.
+/// Mother parses this in `EspNowGatewayClient` — see
+/// `OpenSDL/crates/osdl-core/src/transport/espnow_gateway.rs`.
+fn send_reg(espnow: &EspNow) -> Result<(), anyhow::Error> {
+    let mut payload = Vec::with_capacity(4 + HARDWARE_ID.len());
+    payload.extend_from_slice(b"REG ");
+    payload.extend_from_slice(HARDWARE_ID.as_bytes());
+    match espnow.send(BROADCAST, &payload) {
+        Ok(()) => {
+            log::info!("[reg] announced hardware_id={}", HARDWARE_ID);
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("[reg] failed: {:?}", e);
+            Err(anyhow::anyhow!("{:?}", e))
+        }
     }
 }
 
