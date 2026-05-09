@@ -30,6 +30,11 @@ name = "espnow-diag"
 path = "src/bin/espnow_diag.rs"
 harness = false
 
+[[bin]]
+name = "uart-count"
+path = "src/bin/uart_count.rs"
+harness = false
+
 [profile.release]
 opt-level = "s"
 
